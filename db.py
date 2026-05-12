@@ -48,19 +48,49 @@ class FileStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        # `isolation_level=None` puts us in autocommit mode -- we manage
+        # transactions explicitly via BEGIN/commit below, which avoids
+        # sqlite3's surprising implicit-transaction behaviour and makes
+        # commit timing predictable.
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=30.0,
+            isolation_level=None,
+        )
         conn.row_factory = sqlite3.Row
-        # Per-connection durability + concurrency knobs. WAL mode is
-        # persisted in the database header so this only flips it on the
-        # very first connection, but `synchronous` is per-connection and
-        # must be set every time. FULL keeps fsync on every commit so an
-        # OS crash mid-write cannot lose committed token mappings.
+        # Per-connection durability + concurrency knobs.
+        #
+        # journal_mode=WAL: enables concurrent readers + 1 writer and is
+        #   persisted in the DB header (so this is a cheap re-set after the
+        #   very first connection).
+        # synchronous=NORMAL: the recommended setting for WAL. Still safe
+        #   across application crashes; only loses the last unflushed
+        #   transaction on an OS-level crash, which is an acceptable
+        #   trade-off for a multi-x write throughput improvement.
+        # temp_store=MEMORY: keep temporary indexes/sorts off disk.
+        # cache_size=-20000: ~20MB page cache (negative = KB).
+        # mmap_size=268435456: up to 256MB memory-mapped IO for cheap reads.
+        # busy_timeout=5000: wait up to 5s for a writer to release the lock
+        #   instead of immediately failing with SQLITE_BUSY.
+        # foreign_keys=ON: enforce FK constraints even though we don't
+        #   currently declare any -- future migrations get it for free.
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-20000")
+        conn.execute("PRAGMA mmap_size=268435456")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN")
         try:
             yield conn
-            conn.commit()
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             conn.close()
 
