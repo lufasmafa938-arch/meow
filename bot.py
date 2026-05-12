@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +36,7 @@ from telegram import (
     User,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -65,8 +66,10 @@ class Config:
     def __init__(self) -> None:
         load_dotenv()
         self.bot_token = _require_env("TELEGRAM_BOT_TOKEN")
-        self.storage_chat_id = int(_require_env("TELEGRAM_STORAGE_CHAT_ID"))
-        self.auto_delete_seconds = int(os.environ.get("AUTO_DELETE_SECONDS", "15"))
+        self.storage_chat_id = _require_int_env("TELEGRAM_STORAGE_CHAT_ID")
+        self.auto_delete_seconds = _optional_int_env(
+            "AUTO_DELETE_SECONDS", default=15, minimum=1
+        )
         self.database_path = os.environ.get("DATABASE_PATH", "bot.db")
         self.admin_user_ids = _parse_id_list(_require_env("TELEGRAM_ADMIN_IDS"))
 
@@ -80,6 +83,33 @@ def _require_env(name: str) -> str:
         raise SystemExit(
             f"Missing required environment variable: {name}. "
             f"Copy .env.example to .env and fill it in."
+        )
+    return value
+
+
+def _require_int_env(name: str) -> int:
+    raw = _require_env(name)
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise SystemExit(
+            f"Environment variable {name} must be an integer, got {raw!r}."
+        ) from exc
+
+
+def _optional_int_env(name: str, *, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise SystemExit(
+            f"Environment variable {name} must be an integer, got {raw!r}."
+        ) from exc
+    if value < minimum:
+        raise SystemExit(
+            f"Environment variable {name} must be >= {minimum}, got {value}."
         )
     return value
 
@@ -171,9 +201,29 @@ def _has_attachment(message: Message) -> bool:
 async def _safe_delete(bot, chat_id: int, message_id: int) -> None:
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        logger.info("Auto-deleted message %s in chat %s", message_id, chat_id)
-    except (BadRequest, Forbidden) as exc:
-        # Already deleted, user blocked bot, message too old, etc.
+        logger.debug("Auto-deleted message %s in chat %s", message_id, chat_id)
+    except RetryAfter as exc:
+        # Rate-limited. Wait the suggested duration and retry once.
+        retry_after = float(getattr(exc, "retry_after", 1.0)) + 0.5
+        logger.warning(
+            "delete_message rate-limited on %s/%s; retrying in %.1fs",
+            chat_id,
+            message_id,
+            retry_after,
+        )
+        await asyncio.sleep(retry_after)
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except TelegramError as retry_exc:
+            logger.warning(
+                "Could not auto-delete message %s in chat %s after retry: %s",
+                message_id,
+                chat_id,
+                retry_exc,
+            )
+    except TelegramError as exc:
+        # Already deleted, user blocked bot, message too old, network error,
+        # etc. None of these are fatal -- the file is the user's now.
         logger.warning(
             "Could not auto-delete message %s in chat %s: %s",
             message_id,
@@ -187,7 +237,7 @@ async def _run_countdown(
     application: Application,
     bot,
     chat_id: int,
-    notice_message_id: int,
+    notice_message_id: Optional[int],
     file_message_id: int,
     seconds_left: int,
     downloads: int,
@@ -199,37 +249,98 @@ async def _run_countdown(
     both the delivered file copy and the countdown notice itself. Runs as
     a background `asyncio` task so it does not depend on PTB's optional
     JobQueue (which silently no-ops if its extras aren't installed).
-    """
-    try:
-        while seconds_left > 1:
-            await asyncio.sleep(1)
-            seconds_left -= 1
-            emojis = _get_countdown_emojis(application)
-            text = _format_countdown(
-                token=token,
-                seconds_left=seconds_left,
-                downloads=downloads,
-                emojis=emojis,
-            )
-            try:
-                await bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=notice_message_id,
-                    text=text,
-                    parse_mode=ParseMode.HTML,
-                )
-            except BadRequest as exc:
-                # "Message is not modified" or rate-limit -- log and keep ticking.
-                logger.debug("countdown edit failed (%s); continuing", exc)
 
-        # Wait out the final second, then delete both messages.
-        await asyncio.sleep(1)
-        await _safe_delete(bot, chat_id, file_message_id)
-        await _safe_delete(bot, chat_id, notice_message_id)
+    Robustness notes:
+      - Uses a wall-clock deadline so edits/network round-trips don't add
+        drift on top of every tick.
+      - All edit failures (rate-limits, transient network errors, message
+        deleted, etc.) are swallowed -- the countdown MUST keep ticking so
+        the final delete still fires.
+      - Final delete is wrapped in a `finally` so even an unexpected error
+        during the tick loop cannot leave the delivered file lingering in
+        the recipient's chat.
+    """
+    loop = asyncio.get_running_loop()
+    initial_seconds = max(seconds_left, 0)
+    deadline = loop.time() + initial_seconds
+    # The notice message was already sent with `initial_seconds`. Avoid an
+    # immediate redundant edit of the same value (which would just earn a
+    # "Message is not modified" from Telegram on the very first tick).
+    last_rendered = initial_seconds
+    try:
+        while True:
+            now = loop.time()
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+
+            # Ceiling-round so the visible counter ticks 15, 14, 13, ... 1
+            # instead of jumping past whole seconds when the loop runs late.
+            current_seconds = max(1, math.ceil(remaining))
+            if current_seconds != last_rendered:
+                last_rendered = current_seconds
+                # Skip the live edit if we never managed to send the
+                # notice; the final delete still fires from `finally`.
+                if notice_message_id is None:
+                    pass
+                else:
+                    emojis = _get_countdown_emojis(application)
+                    text = _format_countdown(
+                        token=token,
+                        seconds_left=current_seconds,
+                        downloads=downloads,
+                        emojis=emojis,
+                    )
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=notice_message_id,
+                            text=text,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except RetryAfter as exc:
+                        # Telegram is rate-limiting us. Respect its hint
+                        # and keep ticking -- final delete still runs.
+                        logger.debug(
+                            "countdown edit rate-limited for token %s (retry_after=%s)",
+                            token,
+                            getattr(exc, "retry_after", "?"),
+                        )
+                    except (BadRequest, Forbidden) as exc:
+                        # "Message is not modified", message gone, user
+                        # blocked the bot, etc. Keep ticking; final delete
+                        # handles it.
+                        logger.debug(
+                            "countdown edit failed (%s); continuing", exc
+                        )
+                    except TelegramError as exc:
+                        # NetworkError, TimedOut, etc. Transient.
+                        logger.debug(
+                            "countdown edit transient error for token %s: %s",
+                            token,
+                            exc,
+                        )
+
+            now = loop.time()
+            # Sleep up to 1s, but never past the deadline.
+            sleep_for = min(1.0, max(0.05, deadline - now))
+            await asyncio.sleep(sleep_for)
     except asyncio.CancelledError:
         raise
     except Exception:
         logger.exception("countdown task crashed for token %s", token)
+    finally:
+        # Always try to clean up, even on unexpected errors. Otherwise the
+        # delivered file would stay in the recipient's chat forever, which
+        # is exactly the bug this auto-delete exists to prevent.
+        try:
+            await _safe_delete(bot, chat_id, file_message_id)
+            if notice_message_id is not None:
+                await _safe_delete(bot, chat_id, notice_message_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("countdown cleanup failed for token %s", token)
 
 
 # Registry of premium custom_emoji ids the bot embeds in messages.
@@ -295,6 +406,28 @@ def _format_countdown(
         f'<tg-emoji emoji-id="{key_id}">{html_escape(key_em)}</tg-emoji>'
         f' Token: <code>{safe_token}</code>'
     )
+
+
+_BOT_USERNAME_KEY = "_cached_bot_username"
+
+
+async def _get_bot_username(application: Application) -> str:
+    """Return the bot's @username, caching it after the first lookup.
+
+    `bot.get_me()` is networked; calling it for every share-link build
+    (uploads, /pre listings, etc) is wasteful, and -- more importantly --
+    a transient `get_me()` failure would crash the calling handler. The
+    cache also lets us recover from one-off network errors by reusing
+    the previously-known username.
+    """
+    cached = application.bot_data.get(_BOT_USERNAME_KEY)
+    if cached:
+        return cached
+    me = await application.bot.get_me()
+    username = me.username or ""
+    if username:
+        application.bot_data[_BOT_USERNAME_KEY] = username
+    return username
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +515,7 @@ async def cmd_pre(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     store.touch_user(user.id)
 
-    bot_username = (await context.bot.get_me()).username
+    bot_username = await _get_bot_username(context.application)
     since = store.get_reset_time(user.id)
 
     if config.is_admin(user.id):
@@ -758,32 +891,65 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     blocked = 0
     failed = 0
     for uid in recipients:
-        try:
-            if source_message is not None:
-                await context.bot.copy_message(
-                    chat_id=uid,
-                    from_chat_id=chat.id,
-                    message_id=source_message.message_id,
-                )
-                if text:
+        # Each user may take up to one RetryAfter retry. We never give up
+        # on the broadcast as a whole -- a single user's network blip or
+        # rate-limit shouldn't kill the rest of the run.
+        for attempt in range(2):
+            try:
+                if source_message is not None:
+                    await context.bot.copy_message(
+                        chat_id=uid,
+                        from_chat_id=chat.id,
+                        message_id=source_message.message_id,
+                    )
+                    if text:
+                        await context.bot.send_message(
+                            chat_id=uid,
+                            text=text,
+                            entities=send_entities,
+                        )
+                else:
                     await context.bot.send_message(
                         chat_id=uid,
                         text=text,
                         entities=send_entities,
                     )
-            else:
-                await context.bot.send_message(
-                    chat_id=uid,
-                    text=text,
-                    entities=send_entities,
+                sent += 1
+                break
+            except Forbidden:
+                # User blocked the bot or never started a chat.
+                blocked += 1
+                break
+            except RetryAfter as exc:
+                # Telegram is asking us to back off. Honor the hint and
+                # try this user once more.
+                wait_for = float(getattr(exc, "retry_after", 1.0)) + 0.5
+                logger.warning(
+                    "Broadcast rate-limited on user %s; sleeping %.1fs",
+                    uid,
+                    wait_for,
                 )
-            sent += 1
-        except Forbidden:
-            # User blocked the bot or never started a chat.
-            blocked += 1
-        except BadRequest as exc:
-            logger.warning("Broadcast to %s failed: %s", uid, exc)
-            failed += 1
+                await asyncio.sleep(wait_for)
+                if attempt == 1:
+                    failed += 1
+            except BadRequest as exc:
+                logger.warning("Broadcast to %s failed: %s", uid, exc)
+                failed += 1
+                break
+            except TelegramError as exc:
+                # NetworkError / TimedOut / etc -- count as failed but
+                # keep going.
+                logger.warning(
+                    "Broadcast to %s failed (transient): %s", uid, exc
+                )
+                failed += 1
+                break
+            except Exception:
+                # Last-resort safety net: a bug in our handler or library
+                # must not abort the whole broadcast.
+                logger.exception("Unexpected error broadcasting to %s", uid)
+                failed += 1
+                break
 
         # Stay well under Telegram's per-bot rate limit (~30 msg/s).
         await asyncio.sleep(0.05)
@@ -987,13 +1153,33 @@ async def _upload_admin_file(
             f"permission to post there. ({detail})"
         )
         return
+    except TelegramError as exc:
+        # NetworkError, TimedOut, RetryAfter, etc -- be honest with the
+        # admin instead of silently dropping their upload.
+        logger.exception("Transient error copying message to storage chat")
+        await message.reply_text(
+            "Sorry, I couldn't save that right now (Telegram error: "
+            f"{exc}). Please try again in a moment."
+        )
+        return
 
-    record = store.create(
-        storage_chat_id=config.storage_chat_id,
-        storage_message_id=copied.message_id,
-        owner_user_id=user_id,
-    )
-    bot_username = (await context.bot.get_me()).username
+    try:
+        record = store.create(
+            storage_chat_id=config.storage_chat_id,
+            storage_message_id=copied.message_id,
+            owner_user_id=user_id,
+        )
+    except Exception:
+        # The file is safely in the storage chat, but the token mapping
+        # could not be persisted -- the admin will need to re-upload.
+        logger.exception("Failed to persist file record after storage copy")
+        await message.reply_text(
+            "Saved to storage but couldn't create a share token (database "
+            "error). Please try again."
+        )
+        return
+
+    bot_username = await _get_bot_username(context.application)
     share_link = _build_share_link(bot_username, record.token)
 
     safe_token = html_escape(record.token)
@@ -1043,7 +1229,9 @@ async def _relay_user_to_admins(
                 from_chat_id=message.chat_id,
                 message_id=message.message_id,
             )
-        except (BadRequest, Forbidden) as exc:
+        except TelegramError as exc:
+            # Any Telegram-side failure (admin blocked the bot, network
+            # blip, rate-limit, etc) -- skip this admin, try the next.
             logger.warning(
                 "Could not relay message from user %s to admin %s: %s",
                 sender.id,
@@ -1054,22 +1242,33 @@ async def _relay_user_to_admins(
 
         # Both the header and the copied body should map back to the sender,
         # so the admin can reply to either.
-        store.record_relay(
-            chat_id=admin_id,
-            relay_message_id=header_msg.message_id,
-            sender_user_id=sender.id,
-        )
-        store.record_relay(
-            chat_id=admin_id,
-            relay_message_id=relayed.message_id,
-            sender_user_id=sender.id,
-        )
+        try:
+            store.record_relay(
+                chat_id=admin_id,
+                relay_message_id=header_msg.message_id,
+                sender_user_id=sender.id,
+            )
+            store.record_relay(
+                chat_id=admin_id,
+                relay_message_id=relayed.message_id,
+                sender_user_id=sender.id,
+            )
+        except Exception:
+            # DB hiccup -- the relay landed but admin replies to it won't
+            # route back. Log and continue so we still count delivery.
+            logger.exception(
+                "Failed to record relay metadata for admin %s", admin_id
+            )
         delivered_to_any = True
 
     if not delivered_to_any:
-        await message.reply_text(
-            "Sorry, I couldn't reach the admin right now. Please try again later."
-        )
+        try:
+            await message.reply_text(
+                "Sorry, I couldn't reach the admin right now. Please try "
+                "again later."
+            )
+        except TelegramError as exc:
+            logger.warning("Could not notify user of relay failure: %s", exc)
 
 
 async def _deliver_admin_reply(
@@ -1084,19 +1283,27 @@ async def _deliver_admin_reply(
             from_chat_id=admin_message.chat_id,
             message_id=admin_message.message_id,
         )
-    except (BadRequest, Forbidden) as exc:
+    except TelegramError as exc:
         logger.warning(
             "Could not deliver admin reply to user %s: %s",
             target_user_id,
             exc,
         )
-        await admin_message.reply_text(
-            f"Couldn't deliver the reply (user may have blocked the bot). "
-            f"Telegram error: {exc}"
-        )
+        try:
+            await admin_message.reply_text(
+                "Couldn't deliver the reply (user may have blocked the "
+                f"bot). Telegram error: {exc}"
+            )
+        except TelegramError:
+            logger.warning(
+                "Could not notify admin of reply-delivery failure"
+            )
         return
 
-    await admin_message.reply_text("\U0001F4E4 Sent.")
+    try:
+        await admin_message.reply_text("\U0001F4E4 Sent.")
+    except TelegramError as exc:
+        logger.warning("Could not send 'Sent.' confirmation: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1122,31 +1329,90 @@ async def _deliver_file(
             from_chat_id=record.storage_chat_id,
             message_id=record.storage_message_id,
         )
-    except BadRequest as exc:
+    except RetryAfter as exc:
+        retry_after = float(getattr(exc, "retry_after", 1.0)) + 0.5
+        logger.warning(
+            "copy_message rate-limited delivering token %s; retrying in %.1fs",
+            record.token,
+            retry_after,
+        )
+        await asyncio.sleep(retry_after)
+        try:
+            delivered = await context.bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=record.storage_chat_id,
+                message_id=record.storage_message_id,
+            )
+        except TelegramError as retry_exc:
+            logger.exception("Retry of copy_message also failed")
+            await _try_send_text(
+                context.bot,
+                chat_id,
+                f"Sorry, I couldn't fetch that file right now. ({retry_exc})",
+            )
+            return None
+    except (BadRequest, Forbidden) as exc:
+        # Storage message deleted, bot kicked from storage chat, recipient
+        # blocked the bot, etc. Tell the recipient what we know.
         logger.exception("Failed to copy stored message to recipient")
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"Sorry, I couldn't fetch that file. ({exc.message})",
+        detail = getattr(exc, "message", str(exc))
+        await _try_send_text(
+            context.bot,
+            chat_id,
+            f"Sorry, I couldn't fetch that file. ({detail})",
+        )
+        return None
+    except TelegramError as exc:
+        # NetworkError, TimedOut, anything else from the bot API.
+        logger.exception("Transient error copying stored message to recipient")
+        await _try_send_text(
+            context.bot,
+            chat_id,
+            f"Sorry, I couldn't fetch that file right now. ({exc})",
         )
         return None
 
     # Log the download event (token, user_id, timestamp) and atomically
-    # bump the global counter for this file.
-    downloads = store.record_download(token=record.token, user_id=recipient_user_id)
+    # bump the global counter for this file. If the DB is somehow broken
+    # we still want to schedule the auto-delete, otherwise the delivered
+    # file would linger forever in the recipient's chat.
+    try:
+        downloads = store.record_download(
+            token=record.token, user_id=recipient_user_id
+        )
+    except Exception:
+        logger.exception(
+            "Failed to record download for token %s; using cached count",
+            record.token,
+        )
+        downloads = record.download_count + 1
 
     emojis = _get_countdown_emojis(context.application)
 
     # Send a short notice so the recipient knows the file will disappear.
-    notice = await context.bot.send_message(
-        chat_id=chat_id,
-        text=_format_countdown(
-            token=record.token,
-            seconds_left=ttl_seconds,
-            downloads=downloads,
-            emojis=emojis,
-        ),
-        parse_mode=ParseMode.HTML,
-    )
+    # If the notice send fails (e.g. user blocked the bot mid-flow) we
+    # still schedule the delete using a None notice id so the delivered
+    # file does not linger.
+    notice_message_id: Optional[int] = None
+    try:
+        notice = await context.bot.send_message(
+            chat_id=chat_id,
+            text=_format_countdown(
+                token=record.token,
+                seconds_left=ttl_seconds,
+                downloads=downloads,
+                emojis=emojis,
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        notice_message_id = notice.message_id
+    except TelegramError as exc:
+        logger.warning(
+            "Could not send countdown notice for token %s in chat %s: %s",
+            record.token,
+            chat_id,
+            exc,
+        )
 
     # Run the countdown as a background asyncio task. We deliberately do
     # not use PTB's JobQueue here because it silently no-ops when its
@@ -1157,7 +1423,7 @@ async def _deliver_file(
             application=context.application,
             bot=context.bot,
             chat_id=chat_id,
-            notice_message_id=notice.message_id,
+            notice_message_id=notice_message_id,
             file_message_id=delivered.message_id,
             seconds_left=ttl_seconds,
             downloads=downloads,
@@ -1168,6 +1434,19 @@ async def _deliver_file(
     _RUNNING_COUNTDOWNS.add(task)
     task.add_done_callback(_RUNNING_COUNTDOWNS.discard)
     return delivered
+
+
+async def _try_send_text(bot, chat_id: int, text: str) -> None:
+    """Best-effort send_message that swallows any Telegram error.
+
+    Used in error paths where surfacing a follow-up failure (e.g. the user
+    blocked the bot, so we can't even tell them what went wrong) is worse
+    than just logging it and moving on.
+    """
+    try:
+        await bot.send_message(chat_id=chat_id, text=text)
+    except TelegramError as exc:
+        logger.warning("Could not send error notice to %s: %s", chat_id, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1467,9 @@ async def _resolve_premium_emojis(application: Application) -> None:
         stickers = await application.bot.get_custom_emoji_stickers(
             custom_emoji_ids=all_ids
         )
-    except (BadRequest, Forbidden) as exc:
+    except TelegramError as exc:
+        # Don't let a transient startup network error block boot --
+        # fallback unicode glyphs render fine for non-premium users.
         logger.warning(
             "get_custom_emoji_stickers failed (%s); using unicode fallbacks",
             exc,
@@ -1258,7 +1539,7 @@ async def _set_commands_menu(application: Application) -> None:
             USER_BOT_COMMANDS,
             scope=BotCommandScopeDefault(),
         )
-    except (BadRequest, Forbidden) as exc:
+    except TelegramError as exc:
         logger.warning("set_my_commands (default scope) failed: %s", exc)
 
     for admin_id in config.admin_user_ids:
@@ -1267,14 +1548,14 @@ async def _set_commands_menu(application: Application) -> None:
                 ADMIN_BOT_COMMANDS,
                 scope=BotCommandScopeChat(chat_id=admin_id),
             )
-        except (BadRequest, Forbidden) as exc:
+        except TelegramError as exc:
             logger.warning(
                 "set_my_commands for admin %s failed: %s", admin_id, exc
             )
 
     try:
         await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-    except (BadRequest, Forbidden) as exc:
+    except TelegramError as exc:
         logger.warning("set_chat_menu_button failed: %s", exc)
 
 
@@ -1282,6 +1563,44 @@ async def _post_init(application: Application) -> None:
     """Run all post-init startup tasks in order."""
     await _resolve_premium_emojis(application)
     await _set_commands_menu(application)
+    # Warm the bot-username cache so the very first `/get` or upload after
+    # boot doesn't pay a network round-trip just to build the share link.
+    try:
+        await _get_bot_username(application)
+    except TelegramError as exc:
+        logger.warning("Could not preload bot username (%s); will retry lazily", exc)
+
+
+async def _post_shutdown(application: Application) -> None:
+    """Wait briefly for in-flight countdowns so delivered files don't linger.
+
+    PTB cancels background tasks on shutdown, which would leave delivered
+    files in users' chats forever. We give running countdowns a short grace
+    period to finish their final delete before exiting.
+    """
+    pending = [t for t in _RUNNING_COUNTDOWNS if not t.done()]
+    if not pending:
+        return
+    logger.info("Waiting for %d in-flight countdown(s) to finish", len(pending))
+    try:
+        await asyncio.wait(pending, timeout=20)
+    except Exception:
+        logger.exception("Error while waiting for countdowns on shutdown")
+
+
+async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Global error handler -- log uncaught handler exceptions.
+
+    Without this, an unhandled error in any handler is logged by PTB but
+    can still leave the bot in an inconsistent state on noisy logs. We
+    centralize it so we have one place to add reporting later if needed.
+    """
+    err = context.error
+    if isinstance(err, asyncio.CancelledError):
+        return
+    logger.exception(
+        "Unhandled error while processing update %r", update, exc_info=err
+    )
 
 
 def _count_store_rows(
@@ -1309,15 +1628,25 @@ def _count_store_rows(
 
 
 def build_application(config: Config) -> Application:
+    # The default `concurrent_updates(True)` lets PTB process up to 256
+    # updates in parallel. The HTTP connection pool must be at least as
+    # big or handler tasks queue up waiting for an httpx connection,
+    # which surfaces as random `pool_timeout` errors under load.
     application = (
         Application.builder()
         .token(config.bot_token)
         .concurrent_updates(True)
-        .connection_pool_size(32)
-        .pool_timeout(10.0)
+        .connection_pool_size(256)
+        .pool_timeout(20.0)
+        .connect_timeout(15.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
         .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
+
+    application.add_error_handler(_on_error)
 
     store = FileStore(Path(config.database_path))
     # Surface where state actually lives so the operator can verify the
